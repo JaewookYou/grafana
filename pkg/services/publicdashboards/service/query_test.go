@@ -13,10 +13,13 @@ import (
 
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/components/simplejson"
+	"github.com/grafana/grafana/pkg/infra/log"
 	dashboard2 "github.com/grafana/grafana/pkg/kinds/dashboard"
 	"github.com/grafana/grafana/pkg/services/annotations"
 	"github.com/grafana/grafana/pkg/services/dashboards"
 	dashboardsDB "github.com/grafana/grafana/pkg/services/dashboards/database"
+	"github.com/grafana/grafana/pkg/services/datasources"
+	dsfakes "github.com/grafana/grafana/pkg/services/datasources/fakes"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	. "github.com/grafana/grafana/pkg/services/publicdashboards"
 	"github.com/grafana/grafana/pkg/services/publicdashboards/internal"
@@ -808,6 +811,7 @@ func TestIntegrationBuildMetricRequest(t *testing.T) {
 
 	t.Run("extracts queries from provided dashboard", func(t *testing.T) {
 		reqDTO, err := service.buildMetricRequest(
+			context.Background(),
 			publicDashboard,
 			publicDashboardPD,
 			1,
@@ -858,6 +862,7 @@ func TestIntegrationBuildMetricRequest(t *testing.T) {
 
 	t.Run("returns an error when panel missing", func(t *testing.T) {
 		_, err := service.buildMetricRequest(
+			context.Background(),
 			publicDashboard,
 			publicDashboardPD,
 			49,
@@ -896,6 +901,7 @@ func TestIntegrationBuildMetricRequest(t *testing.T) {
 		publicDashboard := insertTestDashboard(t, dashboardStore, "testDashWithHiddenQuery", 1, 0, "", true, []map[string]interface{}{}, customPanels)
 
 		reqDTO, err := service.buildMetricRequest(
+			context.Background(),
 			publicDashboard,
 			publicDashboardPD,
 			1,
@@ -1398,5 +1404,191 @@ func buildJsonDataWithTimeRange(from, to, timezone string) *simplejson.Json {
 			"from": from, "to": to,
 		},
 		"timezone": timezone,
+	})
+}
+
+func TestResolveStaleDatasourceUIDs(t *testing.T) {
+	t.Run("resolves stale UID when exactly one datasource of the same type exists", func(t *testing.T) {
+		fakeDsService := &dsfakes.FakeDataSourceService{
+			DataSources: []*datasources.DataSource{
+				{UID: "new-uid", Type: "prometheus", OrgID: 1, Name: "Prometheus"},
+			},
+		}
+
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: fakeDsService,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid":  "old-stale-uid",
+					"type": "prometheus",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "new-uid", resolvedUID)
+	})
+
+	t.Run("does not resolve when datasource UID is still valid", func(t *testing.T) {
+		fakeDsService := &dsfakes.FakeDataSourceService{
+			DataSources: []*datasources.DataSource{
+				{UID: "valid-uid", Type: "prometheus", OrgID: 1, Name: "Prometheus"},
+			},
+		}
+
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: fakeDsService,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid":  "valid-uid",
+					"type": "prometheus",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "valid-uid", resolvedUID)
+	})
+
+	t.Run("does not resolve when multiple datasources of same type exist", func(t *testing.T) {
+		fakeDsService := &dsfakes.FakeDataSourceService{
+			DataSources: []*datasources.DataSource{
+				{UID: "ds-1", Type: "prometheus", OrgID: 1, Name: "Prometheus 1"},
+				{UID: "ds-2", Type: "prometheus", OrgID: 1, Name: "Prometheus 2"},
+			},
+		}
+
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: fakeDsService,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid":  "old-stale-uid",
+					"type": "prometheus",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "old-stale-uid", resolvedUID)
+	})
+
+	t.Run("does not resolve when no datasources of the type exist", func(t *testing.T) {
+		fakeDsService := &dsfakes.FakeDataSourceService{
+			DataSources: []*datasources.DataSource{},
+		}
+
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: fakeDsService,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid":  "old-stale-uid",
+					"type": "prometheus",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "old-stale-uid", resolvedUID)
+	})
+
+	t.Run("skips queries without datasource type", func(t *testing.T) {
+		fakeDsService := &dsfakes.FakeDataSourceService{
+			DataSources: []*datasources.DataSource{},
+		}
+
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: fakeDsService,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid": "some-uid",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "some-uid", resolvedUID)
+	})
+
+	t.Run("skips expression datasource UIDs", func(t *testing.T) {
+		fakeDsService := &dsfakes.FakeDataSourceService{
+			DataSources: []*datasources.DataSource{},
+		}
+
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: fakeDsService,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid":  "__expr__",
+					"type": "__expr__",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "__expr__", resolvedUID)
+	})
+
+	t.Run("handles nil dsService gracefully", func(t *testing.T) {
+		service := &PublicDashboardServiceImpl{
+			log:       log.New("test.logger"),
+			dsService: nil,
+		}
+
+		queries := []*simplejson.Json{
+			simplejson.NewFromAny(map[string]interface{}{
+				"datasource": map[string]interface{}{
+					"uid":  "some-uid",
+					"type": "prometheus",
+				},
+				"refId": "A",
+			}),
+		}
+
+		service.resolveStaleDatasourceUIDs(context.Background(), queries, 1)
+
+		resolvedUID := queries[0].Get("datasource").Get("uid").MustString()
+		assert.Equal(t, "some-uid", resolvedUID)
 	})
 }
